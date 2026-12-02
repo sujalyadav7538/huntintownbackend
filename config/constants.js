@@ -83,6 +83,7 @@ export const ACTIONS = {
   RESPONSE_ACCEPTED: "response_accepted",
   RESPONSE_CONTACTED: "response_contacted",
   RESPONSE_COMPLETED: "response_completed",
+  RESPONSE_CHAT_COMPLETED: "response_chat_completed",
   RESPONSE_CANCELLED: "response_cancelled",
   RESPONSE_RECEIVED: "response_received", // hunter: a new response landed on their post
 

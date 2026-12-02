@@ -84,6 +84,11 @@ const userMetricSchema = new mongoose.Schema(
         default: 0,
       },
 
+      chatCompletedResponses: {
+        type: Number,
+        default: 0,
+      },
+
       cancelledResponses: {
         type: Number,
         default: 0,

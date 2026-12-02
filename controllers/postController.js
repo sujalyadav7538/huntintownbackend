@@ -1,6 +1,7 @@
 import mongoose from "mongoose";
 import Post from "../models/postSchema.js";
 import Response from "../models/responseSchema.js";
+import Conversation from "../models/conversationSchema.js";
 import { geoCode, reverseGeoCode } from "../utils/geoCode.js";
 import cloudinary from "../utils/cloudinary.js";
 import { updateUserMetrics } from "../service/userMetricService.js";
@@ -364,7 +365,7 @@ export const updatePost = async (req, res, next) => {
       });
     }
 
-    if (post.author.toString() !== req.user._id) {
+    if (String(post.author) !== String(req.user._id)) {
       return res.status(403).json({
         success: false,
         message: "Unauthorized",
@@ -396,6 +397,18 @@ export const updatePost = async (req, res, next) => {
       });
     }
 
+    if (
+      status !== undefined &&
+      status !== post.status &&
+      (post.status === POST_STATUS.COMPLETED ||
+        post.completedResponseIds != null)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "A completed requirement cannot be reopened or changed",
+      });
+    }
+
     if (coordinates !== undefined) {
       if (
         !Array.isArray(coordinates) ||
@@ -424,7 +437,20 @@ export const updatePost = async (req, res, next) => {
     if (images !== undefined) post.images = images;
     if (status !== undefined) post.status = status;
 
-    await post.save();
+    if (status !== undefined && status !== previousStatus) {
+      post.$where = { status: { $ne: POST_STATUS.COMPLETED } };
+    }
+    try {
+      await post.save();
+    } catch (error) {
+      if (error.name === "DocumentNotFoundError" && post.$where) {
+        return res.status(409).json({
+          success: false,
+          message: "The requirement changed and can no longer be updated. Refresh and try again.",
+        });
+      }
+      throw error;
+    }
 
     if (
       previousStatus !== POST_STATUS.CANCELLED &&
@@ -476,7 +502,7 @@ export const deletePost = async (req, res, next) => {
       });
     }
 
-    if (post.author.toString() !== req.user._id) {
+    if (String(post.author) !== String(req.user._id)) {
       await session.abortTransaction();
 
       return res.status(403).json({
@@ -517,12 +543,27 @@ export const markPostCompleted = async (req, res, next) => {
     session.startTransaction();
 
     const { id } = req.params;
+    const { responseIds } = req.body ?? {};
 
     if (!mongoose.Types.ObjectId.isValid(id)) {
       await session.abortTransaction();
       return res
         .status(400)
         .json({ success: false, message: "Invalid post id" });
+    }
+
+    if (
+      !Array.isArray(responseIds) ||
+      responseIds.some((responseId) =>
+        typeof responseId !== "string" || !mongoose.isValidObjectId(responseId)
+      ) ||
+      new Set(responseIds.map((responseId) => responseId.toLowerCase())).size !== responseIds.length
+    ) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        message: "Select valid, distinct helpers or choose to complete without helpers",
+      });
     }
 
     const post = await Post.findById(id).session(session);
@@ -534,7 +575,7 @@ export const markPostCompleted = async (req, res, next) => {
         .json({ success: false, message: "Post not found" });
     }
 
-    if (post.author.toString() !== req.user._id) {
+    if (String(post.author) !== String(req.user._id)) {
       await session.abortTransaction();
       return res.status(403).json({ success: false, message: "Unauthorized" });
     }
@@ -544,6 +585,14 @@ export const markPostCompleted = async (req, res, next) => {
       POST_STATUS.CANCELLED,
       POST_STATUS.EXPIRED,
     ];
+    if (post.completedResponseIds != null) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        message: "This requirement has already been completed",
+      });
+    }
+
     if (nonCompletableStatuses.includes(post.status)) {
       await session.abortTransaction();
       return res.status(400).json({
@@ -552,19 +601,48 @@ export const markPostCompleted = async (req, res, next) => {
       });
     }
 
+    const conversations = await Conversation.find({
+      post: post._id,
+      hunter: post.author,
+      responseId: { $in: responseIds },
+    }).session(session);
+    const responses = await Response.find({
+      _id: { $in: responseIds },
+      postId: post._id,
+    }).session(session);
+    if (
+      conversations.length !== responseIds.length ||
+      responses.length !== responseIds.length ||
+      conversations.some((conversation) =>
+        !responses.some((response) =>
+          String(response._id) === String(conversation.responseId) &&
+          String(response.respondedBy) === String(conversation.helper)
+        )
+      )
+    ) {
+      await session.abortTransaction();
+      return res.status(400).json({
+        success: false,
+        message: "Selected helpers must have a conversation for this requirement",
+      });
+    }
+
+    const completedAt = new Date();
     post.status = POST_STATUS.COMPLETED;
+    post.completedResponseIds = responseIds;
     await post.save({ session });
 
-    const acceptedResponse = await Response.findOne({
-      postId: post._id,
-      status: RESPONSE_STATUS.ACCEPTED,
-    }).session(session);
-
-    if (acceptedResponse) {
+    for (const response of responses) {
+      const completionAction = response.status === RESPONSE_STATUS.ACCEPTED
+        ? ACTIONS.RESPONSE_COMPLETED
+        : ACTIONS.RESPONSE_CHAT_COMPLETED;
+      response.status = RESPONSE_STATUS.COMPLETED;
+      response.completedAt = completedAt;
+      await response.save({ session });
       await updateUserMetrics(
-        acceptedResponse.respondedBy,
+        response.respondedBy,
         [
-          { type: METRIC_TYPES.HELPER, action: ACTIONS.RESPONSE_COMPLETED },
+          { type: METRIC_TYPES.HELPER, action: completionAction },
           { type: METRIC_TYPES.ACTIVITY, action: ACTIONS.RESPONSE_COMPLETED },
         ],
         session,
@@ -580,10 +658,12 @@ export const markPostCompleted = async (req, res, next) => {
       session,
     );
 
+    await post.populate({
+      path: "author",
+      select: "name avatar rating location",
+      options: { session },
+    });
     await session.commitTransaction();
-    session.endSession();
-
-    await post.populate("author", "name avatar rating location");
 
     return res.status(200).json({
       success: true,
@@ -591,9 +671,10 @@ export const markPostCompleted = async (req, res, next) => {
       post,
     });
   } catch (error) {
-    await session.abortTransaction();
-    session.endSession();
+    if (session.inTransaction()) await session.abortTransaction();
     next(error);
+  } finally {
+    session.endSession();
   }
 };
 

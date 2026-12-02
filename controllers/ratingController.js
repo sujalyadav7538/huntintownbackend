@@ -14,6 +14,12 @@ import {
 const isValidRating = (value) =>
   Number.isInteger(value) && value >= 1 && value <= 5;
 
+const isCompletionParticipant = (post, conversation) =>
+  post.completedResponseIds == null ||
+  post.completedResponseIds.some(
+    (responseId) => String(responseId) === String(conversation.responseId),
+  );
+
 /** GET /api/rating/post/:postId/helpers — owner lists contacted helpers and rating state */
 export const getPostHelpers = async (req, res, next) => {
   try {
@@ -24,7 +30,7 @@ export const getPostHelpers = async (req, res, next) => {
       return res.status(400).json({ success: false, message: "Invalid post id" });
     }
 
-    const post = await Post.findById(postId).select("author title status").lean();
+    const post = await Post.findById(postId).select("author title status completedResponseIds").lean();
     if (!post) {
       return res.status(404).json({ success: false, message: "Post not found" });
     }
@@ -44,7 +50,11 @@ export const getPostHelpers = async (req, res, next) => {
     const ratingByHelper = new Map(ratings.map((r) => [String(r.helper), r]));
 
     const helpers = conversations
-      .filter((conversation) => conversation.helper)
+      .filter((conversation) =>
+        conversation.helper &&
+        (post.status !== POST_STATUS.COMPLETED ||
+          isCompletionParticipant(post, conversation))
+      )
       .map(({ responseId, helper }) => {
         const existing = ratingByHelper.get(String(helper._id));
         return {
@@ -133,6 +143,15 @@ export const rateUser = async (req, res, next) => {
         success: false,
         message:
           "The person you are trying to rate has no conversation on this post",
+      });
+    }
+
+    if (!isCompletionParticipant(post, conversation)) {
+      await session.abortTransaction();
+      session.endSession();
+      return res.status(403).json({
+        success: false,
+        message: "Only helpers selected at completion can be rated",
       });
     }
 
@@ -277,6 +296,9 @@ export const reviewOwner = async (req, res, next) => {
     if (!conversation) {
       return res.status(403).json({ success: false, message: "You have not started a conversation for this post" });
     }
+    if (!isCompletionParticipant(post, conversation)) {
+      return res.status(403).json({ success: false, message: "Only helpers selected at completion can review the owner" });
+    }
 
     const existing = await Rating.findOne({ postId, hunter: post.author, helper: helperId, direction: "helper_to_hunter" });
     if (existing) {
@@ -321,15 +343,23 @@ export const getReviewStatus = async (req, res, next) => {
     const { postId } = req.params;
     const userId = req.user._id;
 
-    const [helperReview, hunterReview] = await Promise.all([
+    if (!mongoose.Types.ObjectId.isValid(postId)) {
+      return res.status(400).json({ success: false, message: "Invalid post id" });
+    }
+    const post = await Post.findById(postId).select("author status completedResponseIds").lean();
+    if (!post) return res.status(404).json({ success: false, message: "Post not found" });
+    const [helperReview, hunterReview, conversation] = await Promise.all([
       Rating.findOne({ postId, helper: userId, direction: "helper_to_hunter" }).select("_id"),
       Rating.findOne({ postId, helper: userId, direction: "hunter_to_helper" }).select("_id"),
+      Conversation.findOne({ post: postId, hunter: post.author, helper: userId }).lean(),
     ]);
 
     return res.status(200).json({
       success: true,
       hasReviewedOwner: !!helperReview,
       ownerHasReviewedYou: !!hunterReview,
+      canReviewOwner: post.status === POST_STATUS.COMPLETED &&
+        !!conversation && isCompletionParticipant(post, conversation),
     });
   } catch (error) {
     next(error);

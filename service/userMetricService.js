@@ -276,6 +276,11 @@ export const updateHelperMetric = async (userId, action, session = null) => {
       metric.helperMetrics.completedResponses++;
       break;
 
+    case ACTIONS.RESPONSE_CHAT_COMPLETED:
+      metric.helperMetrics.chatCompletedResponses =
+        (metric.helperMetrics.chatCompletedResponses ?? 0) + 1;
+      break;
+
     case ACTIONS.RESPONSE_CANCELLED:
       metric.helperMetrics.cancelledResponses++;
       break;

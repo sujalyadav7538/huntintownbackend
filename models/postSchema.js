@@ -106,6 +106,11 @@ const postSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+
+    completedResponseIds: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: MODEL_NAMES.RESPONSE }],
+      default: undefined,
+    },
   },
   {
     timestamps: true,
