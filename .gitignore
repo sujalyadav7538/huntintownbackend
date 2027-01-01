@@ -1,8 +1,28 @@
+# Dependencies and generated output
 node_modules/
 build/
 dist/
+.cache/
+.vercel/
+
+# Test output
 coverage/
-.DS_Store
-*.log
+.nyc_output/
+playwright-report/
+test-results/
+blob-report/
+
+# Local environment files (keep shareable examples)
 .env*
 !.env.example
+!.env.*.example
+
+# Logs and local editor/OS files
+logs/
+*.log
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
