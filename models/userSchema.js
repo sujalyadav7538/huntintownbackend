@@ -187,6 +187,17 @@ const userSchema = new mongoose.Schema(
       },
     },
 
+    services: {
+      type: [{ type: String, trim: true, maxlength: 100 }],
+      default: [],
+      validate: {
+        validator(services) {
+          return services.length <= 50;
+        },
+        message: "A user cannot have more than 50 services",
+      },
+    },
+
     // --------------------------------------------------
     // Address / Location
     // --------------------------------------------------

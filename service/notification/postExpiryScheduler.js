@@ -5,10 +5,12 @@ import { NotificationManager } from "../../utils/notificationManager.js";
 
 const EXPIRING_WINDOW_MS = 24 * 60 * 60 * 1000;
 
-async function hasNotification(postId, action) {
+// A renewed post gets a fresh round of notices, so ignore ones from before this expiry.
+async function hasNotification(postId, action, since) {
   return Notification.exists({
     action,
     "data.postId": postId,
+    createdAt: { $gte: since },
   });
 }
 
@@ -22,7 +24,8 @@ export async function processPostExpiry() {
   }).populate("author", "_id name");
 
   for (const post of expiringPosts) {
-    if (!(await hasNotification(post._id, NOTIFICATION_ACTIONS.POST_EXPIRING))) {
+    const windowStart = new Date(post.expiresAt.getTime() - EXPIRING_WINDOW_MS);
+    if (!(await hasNotification(post._id, NOTIFICATION_ACTIONS.POST_EXPIRING, windowStart))) {
       await NotificationManager.postExpiring({ userId: post.author._id, post });
     }
   }
@@ -38,7 +41,7 @@ export async function processPostExpiry() {
       { $set: { status: POST_STATUS.EXPIRED } },
     );
 
-    if (updated.modifiedCount && !(await hasNotification(post._id, NOTIFICATION_ACTIONS.POST_EXPIRED))) {
+    if (updated.modifiedCount && !(await hasNotification(post._id, NOTIFICATION_ACTIONS.POST_EXPIRED, post.expiresAt))) {
       await NotificationManager.postExpired({ userId: post.author._id, post });
     }
   }

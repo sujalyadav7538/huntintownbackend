@@ -3,7 +3,8 @@ import Response from "../models/responseSchema.js";
 import { GEO_TYPE, POST_STATUS } from "../config/constants.js";
 
 const CANDIDATE_LIMIT = 50;
-const DEFAULT_RADIUS_KM = 5;
+// Matches the widest distance band in recommendation/locationScore.js.
+const DEFAULT_RADIUS_KM = 20;
 
 export const fetchCandidatePosts = async ({ userId, userLocation }) => {
   // Find posts on which the user has already responded.

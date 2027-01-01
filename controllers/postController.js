@@ -10,14 +10,23 @@ import {
   ACTIONS,
   GEO_TYPE,
   POST_STATUS,
+  POST_TYPE,
   RESPONSE_STATUS,
 } from "../config/constants.js";
 import User from "../models/userSchema.js";
+import { parseSearchTerm } from "../utils/search.js";
+import { expiryFrom, maxExpiryDays } from "../utils/postExpiry.js";
+import { findCity, parseCoordinates } from "../config/places.js";
 import {
-  parseSearchTerm,
-  buildSearchRegex,
-  buildFieldsSearch,
-} from "../utils/search.js";
+  CATEGORY_VALUES,
+  DEFAULT_RADIUS_KM,
+  LISTING_FILTERS,
+  LISTING_SORTS,
+  MAX_RADIUS_KM,
+  describeListing,
+  searchListings,
+  visibleListings,
+} from "../service/postSearchService.js";
 
 import {
   createRecommendationPool,
@@ -26,24 +35,6 @@ import {
 } from "../service/recommendationPoolService.js";
 
 const PAGE_SIZE = 20;
-
-const SEARCH_FILTERS = ["all", "urgent", "trending", "nearby", "premium"];
-const TRENDING_MIN_RESPONSES = 8;
-const NEARBY_RADIUS_KM = 10;
-const EARTH_RADIUS_KM = 6378.1;
-
-const parseCoordinates = (lat, lng) => {
-  const latitude = Number(lat);
-  const longitude = Number(lng);
-  const valid =
-    lat !== undefined &&
-    lng !== undefined &&
-    Number.isFinite(latitude) &&
-    Number.isFinite(longitude) &&
-    Math.abs(latitude) <= 90 &&
-    Math.abs(longitude) <= 180;
-  return valid ? [longitude, latitude] : null;
-};
 
 const TITLE_MAX = 100;
 const DESCRIPTION_MAX = 800;
@@ -54,7 +45,6 @@ const QUESTION_MAX = 150;
 const DEFAULT_EXPIRY_DAYS = 7;
 const MIN_EXPIRY_DAYS = 1;
 const MAX_EXPIRY_DAYS = 30;
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 const readString = (value) => (typeof value === "string" ? value.trim() : "");
 
@@ -137,13 +127,21 @@ export const createPost = async (req, res, next) => {
       .slice(0, MAX_QUESTIONS);
 
     const requestedDays = parseInt(req.body.expiryDays, 10);
-    const expiryDays = Number.isFinite(requestedDays)
-      ? Math.min(MAX_EXPIRY_DAYS, Math.max(MIN_EXPIRY_DAYS, requestedDays))
-      : DEFAULT_EXPIRY_DAYS;
+    const expiryDays = Math.min(
+      maxExpiryDays(timeline),
+      Number.isFinite(requestedDays)
+        ? Math.min(MAX_EXPIRY_DAYS, Math.max(MIN_EXPIRY_DAYS, requestedDays))
+        : DEFAULT_EXPIRY_DAYS,
+    );
+    const type =
+      req.body.type === POST_TYPE.OFFER_HELP
+        ? POST_TYPE.OFFER_HELP
+        : POST_TYPE.HELP_NEEDED;
 
     const post = await Post.create({
       title,
       description,
+      type,
       category,
       address,
       location: {
@@ -153,7 +151,7 @@ export const createPost = async (req, res, next) => {
       budget: budget || undefined,
       timeline: timeline || undefined,
       expiryDays,
-      expiresAt: new Date(Date.now() + expiryDays * DAY_MS),
+      expiresAt: expiryFrom(expiryDays),
       questions,
       // Only server-uploaded images are accepted; arbitrary client URLs are ignored.
       images: (req.files ?? []).map((file) => file.path),
@@ -181,21 +179,23 @@ export const createPost = async (req, res, next) => {
 export const getAllPosts = async (req, res, next) => {
   try {
     const page = Math.max(1, parseInt(req.query.page) || 1);
-    const limit = Math.min(50, parseInt(req.query.limit) || 12);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 12));
     const skip = (page - 1) * limit;
+    const query = visibleListings();
 
     const [posts, total] = await Promise.all([
-      Post.find()
+      Post.find(query)
         .populate("author", "name avatar rating trustscore location")
-        .sort({ createdAt: -1 })
+        .sort({ createdAt: -1, _id: -1 })
         .skip(skip)
         .limit(limit),
-      Post.countDocuments(),
+      Post.countDocuments(query),
     ]);
 
     return res.status(200).json({
       success: true,
       count: posts.length,
+      total,
       page,
       hasMore: skip + posts.length < total,
       posts,
@@ -207,106 +207,72 @@ export const getAllPosts = async (req, res, next) => {
 
 export const searchPosts = async (req, res, next) => {
   try {
-    const q = parseSearchTerm(req.query.q);
-    const filter =
-      typeof req.query.filter === "string"
-        ? req.query.filter.toLowerCase()
-        : "all";
+    const readParam = (name) =>
+      typeof req.query[name] === "string" ? req.query[name].trim().toLowerCase() : "";
+    const reject = (message) => res.status(400).json({ success: false, message });
 
-    if (!SEARCH_FILTERS.includes(filter)) {
-      return res.status(400).json({
-        success: false,
-        message: `Invalid filter. Use one of: ${SEARCH_FILTERS.join(", ")}`,
-      });
+    const filter = readParam("filter") || "all";
+    if (!LISTING_FILTERS.includes(filter)) {
+      return reject(`Invalid filter. Use one of: ${LISTING_FILTERS.join(", ")}`);
+    }
+
+    const category = readParam("category");
+    if (category && !CATEGORY_VALUES.includes(category)) {
+      return reject(`Invalid category. Use one of: ${CATEGORY_VALUES.join(", ")}`);
+    }
+
+    const citySlug = readParam("city");
+    const city = citySlug ? findCity(citySlug) : undefined;
+    if (citySlug && !city) return reject("Unknown city");
+
+    const sort = readParam("sort") || undefined;
+    if (sort && !LISTING_SORTS.includes(sort)) {
+      return reject(`Invalid sort. Use one of: ${LISTING_SORTS.join(", ")}`);
     }
 
     const page = Math.max(1, parseInt(req.query.page) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || PAGE_SIZE));
-    const skip = (page - 1) * limit;
+    const radiusKm = Math.min(
+      MAX_RADIUS_KM,
+      Math.max(1, Number(req.query.radius) || DEFAULT_RADIUS_KM),
+    );
     const userId = req.user?._id;
 
-    // Same visibility rules as the Explore feed.
-    const query = {
-      status: { $in: [POST_STATUS.LIVE, POST_STATUS.IN_PROGRESS] },
-      expiresAt: { $gt: new Date() },
-    };
-    const and = [];
-
-    if (userId) {
-      const appliedPostIds = await Response.find({ respondedBy: userId }).distinct(
-        "postId",
-      );
-      query.author = { $ne: userId };
-      query._id = { $nin: appliedPostIds };
-    }
-
-    if (q) {
-      const regex = buildSearchRegex(q);
-      const authors = await User.find({ name: regex })
-        .select("_id")
-        .limit(200)
-        .lean();
-      and.push({
-        $or: [
-          ...buildFieldsSearch(regex),
-          { author: { $in: authors.map((author) => author._id) } },
-        ],
-      });
-    }
-
-    if (filter === "urgent") {
-      and.push({ $or: [{ title: /urgent/i }, { description: /urgent/i }] });
-    } else if (filter === "trending") {
-      query.responsesCount = { $gte: TRENDING_MIN_RESPONSES };
-    } else if (filter === "premium") {
-      query.budget = { $exists: true, $not: /^\s*(negotiable)?\s*$/i };
-    } else if (filter === "nearby") {
-      let coordinates = parseCoordinates(req.query.lat, req.query.lng);
-
-      if (!coordinates && userId) {
+    let origin = parseCoordinates(req.query.lat, req.query.lng);
+    if (!origin && filter === "nearby") {
+      if (userId) {
         const user = await User.findById(userId).select("location").lean();
         const [lng, lat] = user?.location?.coordinates ?? [];
-        coordinates = parseCoordinates(lat, lng);
+        origin = parseCoordinates(lat, lng);
       }
-
-      if (!coordinates) {
-        return res.status(400).json({
-          success: false,
-          message: "Location is required for the nearby filter",
-        });
-      }
-
-      query.location = {
-        $geoWithin: {
-          $centerSphere: [coordinates, NEARBY_RADIUS_KM / EARTH_RADIUS_KM],
-        },
-      };
+      if (!origin) return reject("Location is required for the nearby filter");
     }
 
-    if (and.length) query.$and = and;
+    const exclude = {};
+    if (userId) {
+      const appliedPostIds = await Response.find({ respondedBy: userId }).distinct("postId");
+      exclude.author = { $ne: userId };
+      exclude._id = { $nin: appliedPostIds };
+    }
 
-    const sort =
-      filter === "trending"
-        ? { responsesCount: -1, createdAt: -1 }
-        : { createdAt: -1 };
-
-    const [posts, total] = await Promise.all([
-      Post.find(query)
-        .populate("author", "name avatar rating trustscore location role")
-        .sort(sort)
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      Post.countDocuments(query),
-    ]);
+    const result = await searchListings({
+      q: parseSearchTerm(req.query.q),
+      filter,
+      category,
+      city,
+      origin,
+      radiusKm,
+      sort,
+      exclude,
+      skip: (page - 1) * limit,
+      limit,
+    });
 
     return res.status(200).json({
       success: true,
-      count: posts.length,
-      total,
+      count: result.posts.length,
       page,
-      hasMore: skip + posts.length < total,
-      posts,
+      ...result,
     });
   } catch (error) {
     next(error);
@@ -324,10 +290,9 @@ export const getPostById = async (req, res, next) => {
       });
     }
 
-    const post = await Post.findById(id).populate(
-      "author",
-      "name avatar rating location",
-    );
+    const post = await Post.findById(id)
+      .populate("author", "name avatar rating trustscore createdAt")
+      .lean();
 
     if (!post) {
       return res.status(404).json({
@@ -338,7 +303,7 @@ export const getPostById = async (req, res, next) => {
 
     return res.status(200).json({
       success: true,
-      post,
+      post: describeListing(post),
     });
   } catch (error) {
     next(error);
@@ -436,6 +401,14 @@ export const updatePost = async (req, res, next) => {
     if (contactMethods !== undefined) post.contactMethods = contactMethods;
     if (images !== undefined) post.images = images;
     if (status !== undefined) post.status = status;
+
+    // Reopening an expired post needs a new expiry, or the scheduler expires it again.
+    if (
+      status === POST_STATUS.LIVE &&
+      (previousStatus === POST_STATUS.EXPIRED || post.expiresAt <= new Date())
+    ) {
+      post.expiresAt = expiryFrom(post.expiryDays);
+    }
 
     if (status !== undefined && status !== previousStatus) {
       post.$where = { status: { $ne: POST_STATUS.COMPLETED } };

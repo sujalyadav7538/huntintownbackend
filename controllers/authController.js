@@ -89,17 +89,11 @@ export const Signup = async (req, res, next) => {
     // Password validation
     // --------------------------------------------------
 
-    const hasRequiredPasswordStrength =
-      password.length >= 8 &&
-      /[A-Z]/.test(password) &&
-      /[0-9]/.test(password) &&
-      /[^A-Za-z0-9\s]/.test(password);
-
-    if (!hasRequiredPasswordStrength) {
+    // Keep in sync with frontend/src/features/auth/passwordPolicy.ts.
+    if (password.length < 8 || new Set(password).size < 4) {
       return res.status(400).json({
         success: false,
-        message:
-          "Use at least 8 characters, including one uppercase letter, one number, and one special character (such as ! or #).",
+        message: "Use at least 8 characters, and avoid repeating the same few.",
       });
     }
 

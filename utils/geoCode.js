@@ -6,7 +6,7 @@ export const geoCode = async (address) => {
     const response = await fetch(
       `https://api.geoapify.com/v1/geocode/search?text=${encodeURIComponent(
         address,
-      )}&apiKey=${process.env.GEOAPIFY_API_KEY}`,
+      )}&filter=countrycode:in&bias=proximity:77.209,28.6139&apiKey=${process.env.GEOAPIFY_API_KEY}`,
       requestOptions,
     );
     const data = await response.json();

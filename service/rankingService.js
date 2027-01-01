@@ -9,13 +9,13 @@ export const rankPosts = async ({ user, posts }) => {
   const ownerIds = posts.map((post) => post.author?._id).filter(Boolean);
 
   const metrics = await Metric.find({
-    user: {
+    userId: {
       $in: ownerIds,
     },
   }).lean();
 
   const metricMap = new Map(
-    metrics.map((metric) => [metric.user.toString(), metric]),
+    metrics.map((metric) => [metric.userId.toString(), metric]),
   );
 
   const rankedPosts = posts.map((post) => {

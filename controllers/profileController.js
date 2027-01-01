@@ -10,6 +10,13 @@ import Metric from "../models/userMetricSchema.js";
 import UserBadge from "../models/userBadgeSchema.js";
 import UserShowcase from "../models/userShowCase.js";
 import Post from "../models/postSchema.js";
+import { cityCondition, cityNameFor, findCity } from "../config/places.js";
+import { buildFieldsSearch, buildSearchRegex, parseSearchTerm, splitSearchTerms } from "../utils/search.js";
+
+// Signed-out visitors see reputation and work, never contact details or coordinates.
+const GUEST_PROFILE_FIELDS =
+  "name bio about role avatar coverImage skills services website socialLinks address location rating trustscore isEmailVerified isPhoneVerified governmentVerificationStatus createdAt";
+const MAX_HELPERS_PER_PAGE = 24;
 
 const serializeBadges = (userBadge) =>
   (userBadge?.badges ?? []).map((badge) => {
@@ -109,12 +116,24 @@ export const getPublicProfile = async (req, res, next) => {
 
     const publicUserId = id.trim();
 
+    if (!mongoose.Types.ObjectId.isValid(publicUserId)) {
+      return res.status(404).json({
+        success: false,
+        message: "User not found",
+      });
+    }
+
     const user = await User.findOne({
       _id: publicUserId,
       isActive: true,
     })
-      .select("-passwordHash -googleId -__v")
+      .select(req.user ? "-passwordHash -googleId -__v" : GUEST_PROFILE_FIELDS)
       .lean();
+
+    if (user && !req.user) {
+      user.address = cityNameFor(user);
+      delete user.location;
+    }
 
     if (!user) {
       return res.status(404).json({
@@ -169,6 +188,74 @@ export const getPublicProfile = async (req, res, next) => {
           items: [],
         },
       },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+/** GET /api/profile/helpers — public directory of members who listed skills */
+export const getHelpers = async (req, res, next) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(
+      MAX_HELPERS_PER_PAGE,
+      Math.max(1, parseInt(req.query.limit, 10) || 12),
+    );
+    const skip = (page - 1) * limit;
+
+    const citySlug = typeof req.query.city === "string" ? req.query.city : "";
+    const city = citySlug ? findCity(citySlug) : undefined;
+    if (citySlug && !city) {
+      return res.status(400).json({ success: false, message: "Unknown city" });
+    }
+
+    const and = [{ isActive: true, "skills.0": { $exists: true } }];
+    if (city) and.push(cityCondition(city));
+    for (const term of splitSearchTerms(parseSearchTerm(req.query.q))) {
+      and.push({
+        $or: buildFieldsSearch(buildSearchRegex(term), ["name", "role", "skills", "services"]),
+      });
+    }
+    const query = { $and: and };
+
+    const [users, total] = await Promise.all([
+      User.find(query)
+        .select(
+          "name avatar role bio skills address location rating trustscore isEmailVerified isPhoneVerified governmentVerificationStatus",
+        )
+        .sort({ trustscore: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      User.countDocuments(query),
+    ]);
+
+    const metrics = await Metric.find({ userId: { $in: users.map((user) => user._id) } })
+      .select("userId helperMetrics reviewMetrics responseMetrics")
+      .lean();
+    const metricByUser = new Map(metrics.map((metric) => [String(metric.userId), metric]));
+
+    return res.status(200).json({
+      success: true,
+      total,
+      hasMore: skip + users.length < total,
+      helpers: users.map(({ address, location, skills, ...user }) => {
+        const metric = metricByUser.get(String(user._id));
+        const replies = metric?.responseMetrics?.helper;
+        return {
+          ...user,
+          skills: skills.slice(0, 6),
+          city: cityNameFor({ address, location }),
+          completedJobs:
+            (metric?.helperMetrics?.completedResponses ?? 0) +
+            (metric?.helperMetrics?.chatCompletedResponses ?? 0),
+          totalReviews: metric?.reviewMetrics?.totalReviews ?? 0,
+          averageReplyMinutes: replies?.totalResponses
+            ? Math.round(replies.averageResponseTime)
+            : null,
+        };
+      }),
     });
   } catch (error) {
     next(error);
@@ -283,6 +370,7 @@ export const updateProfile = async (req, res, next) => {
       role,
       bio,
       skills,
+      services,
       address,
       coordinates,
       phone,
@@ -292,6 +380,7 @@ export const updateProfile = async (req, res, next) => {
     } = req.body;
 
     skills = parseJSONField(skills, "skills");
+    services = parseJSONField(services, "services");
     coordinates = parseJSONField(coordinates, "coordinates");
     socialLinks = parseJSONField(socialLinks, "socialLinks");
 
@@ -492,6 +581,21 @@ export const updateProfile = async (req, res, next) => {
       skills = [...new Set(skills.map((skill) => skill.trim()))];
     }
 
+    if (services !== undefined) {
+      if (
+        !Array.isArray(services) ||
+        services.length > 50 ||
+        services.some((service) => typeof service !== "string" || service.trim().length > 100)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Services must be a list of up to 50 short names",
+        });
+      }
+
+      services = [...new Set(services.map((service) => service.trim()).filter(Boolean))];
+    }
+
     // --------------------------------------------------
     // Validate coordinates
     // --------------------------------------------------
@@ -528,6 +632,10 @@ export const updateProfile = async (req, res, next) => {
 
     if (skills !== undefined) {
       user.skills = skills;
+    }
+
+    if (services !== undefined) {
+      user.services = services;
     }
 
     if (address !== undefined) {

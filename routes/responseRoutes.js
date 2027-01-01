@@ -5,6 +5,7 @@ import {
   getMyActivity,
   getMyPosts,
   getAllResponses,
+  acceptResponse,
 } from "../controllers/responseController.js";
 
 import { verifyToken } from "../middlewares/authMiddleware.js";
@@ -19,6 +20,7 @@ router.get("/post/:postId", getAllResponses);
 
 // The post owner can open a private conversation with an applicant.
 router.post("/:responseId/conversation", verifyToken, startResponseConversation);
+router.patch("/:responseId/accept", verifyToken, acceptResponse);
 
 // Get current user's submitted responses (activity feed)
 router.get("/my-activity", verifyToken, getMyActivity);

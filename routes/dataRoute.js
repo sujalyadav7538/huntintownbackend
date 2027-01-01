@@ -1,11 +1,10 @@
 import Router from "express";
 
-import { getLivePosts } from "../controllers/dataController.js";
+import { getLivePosts, getStories } from "../controllers/dataController.js";
 
 const router = Router();
 
-// Define your routes here
-router.get("/livePosts",getLivePosts);
-
+router.get("/livePosts", getLivePosts);
+router.get("/stories", getStories);
 
 export default router;
